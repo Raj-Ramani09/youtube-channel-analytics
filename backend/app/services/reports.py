@@ -1,6 +1,6 @@
+import csv
 import io
 from datetime import datetime, timezone
-import pandas as pd
 from fpdf import FPDF, XPos, YPos
 
 from app.schemas import ChannelAnalyticsResponse
@@ -12,31 +12,47 @@ def _sanitize_latin1(text: str) -> str:
 
 
 def generate_csv_report(data: ChannelAnalyticsResponse) -> bytes:
-    rows = [
-        {
-            "Rank": v.performance_rank,
-            "Video ID": v.video_id,
-            "Title": v.title,
-            "Format": "Short" if v.is_short else "Long-form",
-            "Duration": v.duration_formatted,
-            "Published At": v.published_at.strftime("%Y-%m-%d %H:%M UTC"),
-            "Views": v.view_count,
-            "Likes": v.like_count,
-            "Comments": v.comment_count,
-            "Engagement Rate (%)": v.engagement_rate,
-            "Outlier Score (x Median)": v.outlier_score,
-            "Outlier": "Yes" if v.is_outlier else "No",
-            "URL": v.url,
-        }
-        for v in data.videos
+    fieldnames = [
+        "Rank",
+        "Video ID",
+        "Title",
+        "Format",
+        "Duration",
+        "Published At",
+        "Views",
+        "Likes",
+        "Comments",
+        "Engagement Rate (%)",
+        "Outlier Score (x Median)",
+        "Outlier",
+        "URL",
     ]
-    df = pd.DataFrame(rows)
     buffer = io.StringIO()
     buffer.write("# YouTube Analytics Pro - Video Performance Report\n")
     buffer.write(f"# Channel: {data.channel.title} ({data.channel.channel_id})\n")
     buffer.write(f"# Data Source: {'DEMO MODE' if data.availability.is_demo else 'YouTube Data API v3'}\n")
     buffer.write(f"# Generated At: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n")
-    df.to_csv(buffer, index=False)
+
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames)
+    writer.writeheader()
+    for v in data.videos:
+        writer.writerow(
+            {
+                "Rank": v.performance_rank,
+                "Video ID": v.video_id,
+                "Title": v.title,
+                "Format": "Short" if v.is_short else "Long-form",
+                "Duration": v.duration_formatted,
+                "Published At": v.published_at.strftime("%Y-%m-%d %H:%M UTC"),
+                "Views": v.view_count,
+                "Likes": v.like_count,
+                "Comments": v.comment_count,
+                "Engagement Rate (%)": v.engagement_rate,
+                "Outlier Score (x Median)": v.outlier_score,
+                "Outlier": "Yes" if v.is_outlier else "No",
+                "URL": v.url,
+            }
+        )
     return buffer.getvalue().encode("utf-8-sig")
 
 

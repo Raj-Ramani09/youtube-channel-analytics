@@ -1,7 +1,7 @@
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+import statistics
 from typing import Any, Dict, List, Optional
-import numpy as np
-import pandas as pd
 from sqlalchemy.orm import Session
 
 from app.models import ChannelSnapshot
@@ -31,7 +31,10 @@ def _safe_int(value: Any, default: int = 0) -> int:
 def _parse_dt(iso_str: Optional[str]) -> datetime:
     if not iso_str:
         return datetime.now(timezone.utc)
-    return datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+    dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _classify_short(duration_seconds: int, title: str, description: str) -> bool:
@@ -50,7 +53,13 @@ def _classify_short(duration_seconds: int, title: str, description: str) -> bool
     return False
 
 
-def _record_snapshot(db: Session, channel_info: ChannelInfo, total_subs: int, total_views: int, total_videos: int) -> List[ChannelSnapshot]:
+def _record_snapshot(
+    db: Session,
+    channel_info: ChannelInfo,
+    total_subs: int,
+    total_views: int,
+    total_videos: int,
+) -> List[ChannelSnapshot]:
     """
     Store a channel snapshot if no snapshot exists in the last 6 hours,
     and return all recorded snapshots for this channel ordered chronologically.
@@ -91,38 +100,41 @@ def _record_snapshot(db: Session, channel_info: ChannelInfo, total_subs: int, to
     )
 
 
-def _aggregate_timeline(df: pd.DataFrame, freq: str) -> List[TimelinePoint]:
-    if df.empty:
+def _aggregate_timeline(rows: List[Dict[str, Any]], freq: str) -> List[TimelinePoint]:
+    if not rows:
         return []
-    work = df.copy()
-    work["published_at"] = pd.to_datetime(work["published_at"], utc=True)
-    work = work.set_index("published_at").sort_index()
 
-    grouped = work.resample(freq).agg(
-        views=("view_count", "sum"),
-        likes=("like_count", "sum"),
-        comments=("comment_count", "sum"),
-        videos_published=("video_id", "count"),
-        avg_engagement_rate=("engagement_rate", "mean"),
-    )
-    grouped = grouped[grouped["videos_published"] > 0]
+    buckets: Dict[tuple, List[Dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        dt: datetime = r["published_at"]
+        if freq == "ME":
+            key = (dt.year, dt.month)
+        elif freq == "W":
+            # Start of ISO week (Monday)
+            week_start = (dt - timedelta(days=dt.weekday())).date()
+            key = (week_start.year, week_start.month, week_start.day)
+        else:
+            d = dt.date()
+            key = (d.year, d.month, d.day)
+        buckets[key].append(r)
 
     points: List[TimelinePoint] = []
-    for idx, row in grouped.iterrows():
+    for key in sorted(buckets.keys()):
+        items = buckets[key]
         if freq == "ME":
-            label = idx.strftime("%b %Y")
-        elif freq == "W":
-            label = idx.strftime("%d %b")
+            label = datetime(key[0], key[1], 1).strftime("%b %Y")
         else:
-            label = idx.strftime("%d %b")
+            label = datetime(key[0], key[1], key[2]).strftime("%d %b")
+
+        avg_eng = statistics.mean(i["engagement_rate"] for i in items)
         points.append(
             TimelinePoint(
                 period=label,
-                views=int(row["views"]),
-                likes=int(row["likes"]),
-                comments=int(row["comments"]),
-                videos_published=int(row["videos_published"]),
-                avg_engagement_rate=round(float(row["avg_engagement_rate"] or 0.0), 2),
+                views=sum(i["view_count"] for i in items),
+                likes=sum(i["like_count"] for i in items),
+                comments=sum(i["comment_count"] for i in items),
+                videos_published=len(items),
+                avg_engagement_rate=round(float(avg_eng), 2),
             )
         )
     return points
@@ -256,7 +268,6 @@ def build_channel_analytics(
     total_views = _safe_int(stats.get("viewCount"))
     total_videos = _safe_int(stats.get("videoCount"))
 
-    # Parse videos
     parsed_rows: List[Dict[str, Any]] = []
     for v in videos_raw:
         v_snip = v.get("snippet", {})
@@ -297,28 +308,29 @@ def build_channel_analytics(
             }
         )
 
-    df = pd.DataFrame(parsed_rows)
-    if not df.empty:
-        median_views = float(np.median(df["view_count"].to_numpy(dtype=float)))
-        mean_views = float(np.mean(df["view_count"].to_numpy(dtype=float)))
-        sum_views = int(df["view_count"].sum())
-        sum_likes = int(df["like_count"].sum())
-        sum_comments = int(df["comment_count"].sum())
+    if parsed_rows:
+        view_vals = [float(r["view_count"]) for r in parsed_rows]
+        median_views = float(statistics.median(view_vals))
+        mean_views = float(statistics.mean(view_vals))
+        sum_views = sum(r["view_count"] for r in parsed_rows)
+        sum_likes = sum(r["like_count"] for r in parsed_rows)
+        sum_comments = sum(r["comment_count"] for r in parsed_rows)
         overall_eng = ((sum_likes + sum_comments) / sum_views * 100.0) if sum_views > 0 else 0.0
 
-        # Outlier detection: ratio to median + z-score
-        views_arr = df["view_count"].to_numpy(dtype=float)
-        std_views = float(np.std(views_arr)) if len(views_arr) > 1 else 0.0
+        std_views = float(statistics.pstdev(view_vals)) if len(view_vals) > 1 else 0.0
         denom = median_views if median_views > 0 else 1.0
-        df["outlier_score"] = np.round(views_arr / denom, 2)
-        if std_views > 0:
-            z_scores = (views_arr - mean_views) / std_views
-            df["is_outlier"] = (df["outlier_score"] >= 2.0) | (z_scores >= 1.5)
-        else:
-            df["is_outlier"] = False
+        for r in parsed_rows:
+            score = round(r["view_count"] / denom, 2)
+            r["outlier_score"] = score
+            if std_views > 0:
+                z_score = (r["view_count"] - mean_views) / std_views
+                r["is_outlier"] = (score >= 2.0) or (z_score >= 1.5)
+            else:
+                r["is_outlier"] = False
 
-        df = df.sort_values("view_count", ascending=False).reset_index(drop=True)
-        df["performance_rank"] = np.arange(1, len(df) + 1)
+        parsed_rows.sort(key=lambda x: x["view_count"], reverse=True)
+        for idx, r in enumerate(parsed_rows, start=1):
+            r["performance_rank"] = idx
     else:
         median_views = 0.0
         mean_views = 0.0
@@ -357,7 +369,7 @@ def build_channel_analytics(
         total_subscribers=total_subs,
         total_views=total_views,
         total_videos=total_videos,
-        analyzed_video_count=len(df),
+        analyzed_video_count=len(parsed_rows),
         avg_views_per_video=round(mean_views, 1),
         median_views_per_video=round(median_views, 1),
         engagement_rate=round(overall_eng, 2),
@@ -367,23 +379,23 @@ def build_channel_analytics(
     )
 
     # Content mix
-    if not df.empty:
-        shorts_df = df[df["is_short"]]
-        long_df = df[~df["is_short"]]
-        s_cnt = int(len(shorts_df))
-        l_cnt = int(len(long_df))
+    if parsed_rows:
+        shorts_rows = [r for r in parsed_rows if r["is_short"]]
+        long_rows = [r for r in parsed_rows if not r["is_short"]]
+        s_cnt = len(shorts_rows)
+        l_cnt = len(long_rows)
         total_cnt = s_cnt + l_cnt
-        s_views = int(shorts_df["view_count"].sum()) if s_cnt else 0
-        l_views = int(long_df["view_count"].sum()) if l_cnt else 0
-        s_avg = float(shorts_df["view_count"].mean()) if s_cnt else 0.0
-        l_avg = float(long_df["view_count"].mean()) if l_cnt else 0.0
+        s_views = sum(r["view_count"] for r in shorts_rows)
+        l_views = sum(r["view_count"] for r in long_rows)
+        s_avg = (s_views / s_cnt) if s_cnt else 0.0
+        l_avg = (l_views / l_cnt) if l_cnt else 0.0
         s_eng = (
-            float((shorts_df["like_count"].sum() + shorts_df["comment_count"].sum()) / s_views * 100.0)
+            (sum(r["like_count"] + r["comment_count"] for r in shorts_rows) / s_views * 100.0)
             if s_views > 0
             else 0.0
         )
         l_eng = (
-            float((long_df["like_count"].sum() + long_df["comment_count"].sum()) / l_views * 100.0)
+            (sum(r["like_count"] + r["comment_count"] for r in long_rows) / l_views * 100.0)
             if l_views > 0
             else 0.0
         )
@@ -414,19 +426,19 @@ def build_channel_analytics(
         )
 
     # Publishing frequency
-    if not df.empty and len(df) >= 2:
-        dates = pd.to_datetime(df["published_at"], utc=True).sort_values()
-        span_days = max((dates.iloc[-1] - dates.iloc[0]).total_seconds() / 86400.0, 1.0)
-        videos_per_week = round(len(df) / (span_days / 7.0), 2)
-        diffs = dates.diff().dropna().dt.total_seconds() / 86400.0
-        avg_gap = round(float(diffs.mean()), 1) if not diffs.empty else None
-        most_active_day = str(dates.dt.day_name().mode().iloc[0])
-        last_upload = dates.iloc[-1].to_pydatetime()
-    elif not df.empty:
+    if len(parsed_rows) >= 2:
+        dates = sorted(r["published_at"] for r in parsed_rows)
+        span_days = max((dates[-1] - dates[0]).total_seconds() / 86400.0, 1.0)
+        videos_per_week = round(len(parsed_rows) / (span_days / 7.0), 2)
+        gaps = [(dates[i] - dates[i - 1]).total_seconds() / 86400.0 for i in range(1, len(dates))]
+        avg_gap = round(statistics.mean(gaps), 1) if gaps else None
+        most_active_day = Counter(d.strftime("%A") for d in dates).most_common(1)[0][0]
+        last_upload = dates[-1]
+    elif len(parsed_rows) == 1:
         videos_per_week = 0.0
         avg_gap = None
-        most_active_day = pd.to_datetime(df["published_at"].iloc[0], utc=True).day_name()
-        last_upload = pd.to_datetime(df["published_at"].iloc[0], utc=True).to_pydatetime()
+        last_upload = parsed_rows[0]["published_at"]
+        most_active_day = last_upload.strftime("%A")
     else:
         videos_per_week = 0.0
         avg_gap = None
@@ -440,22 +452,20 @@ def build_channel_analytics(
         last_upload_at=last_upload,
     )
 
-    # Timelines
-    daily_tl = _aggregate_timeline(df, "D")
-    weekly_tl = _aggregate_timeline(df, "W")
-    monthly_tl = _aggregate_timeline(df, "ME")
+    daily_tl = _aggregate_timeline(parsed_rows, "D")
+    weekly_tl = _aggregate_timeline(parsed_rows, "W")
+    monthly_tl = _aggregate_timeline(parsed_rows, "ME")
 
     # Period comparison (Last 30d vs Prior 30d of published videos)
     now = datetime.now(timezone.utc)
-    if not df.empty:
-        df_dates = pd.to_datetime(df["published_at"], utc=True)
+    if parsed_rows:
         cutoff_30 = now - timedelta(days=30)
         cutoff_60 = now - timedelta(days=60)
-        curr_df = df[df_dates >= cutoff_30]
-        prev_df = df[(df_dates >= cutoff_60) & (df_dates < cutoff_30)]
+        curr_rows = [r for r in parsed_rows if r["published_at"] >= cutoff_30]
+        prev_rows = [r for r in parsed_rows if cutoff_60 <= r["published_at"] < cutoff_30]
 
-        curr_views = int(curr_df["view_count"].sum()) if not curr_df.empty else 0
-        prev_views = int(prev_df["view_count"].sum()) if not prev_df.empty else 0
+        curr_views = sum(r["view_count"] for r in curr_rows)
+        prev_views = sum(r["view_count"] for r in prev_rows)
         pct_change = (
             round(((curr_views - prev_views) / prev_views) * 100.0, 1)
             if prev_views > 0
@@ -467,10 +477,14 @@ def build_channel_analytics(
             current_views=curr_views,
             previous_views=prev_views,
             views_change_pct=pct_change,
-            current_videos=int(len(curr_df)),
-            previous_videos=int(len(prev_df)),
-            current_avg_engagement=round(float(curr_df["engagement_rate"].mean()), 2) if not curr_df.empty else 0.0,
-            previous_avg_engagement=round(float(prev_df["engagement_rate"].mean()), 2) if not prev_df.empty else 0.0,
+            current_videos=len(curr_rows),
+            previous_videos=len(prev_rows),
+            current_avg_engagement=round(statistics.mean(r["engagement_rate"] for r in curr_rows), 2)
+            if curr_rows
+            else 0.0,
+            previous_avg_engagement=round(statistics.mean(r["engagement_rate"] for r in prev_rows), 2)
+            if prev_rows
+            else 0.0,
             note="Based on cumulative views & engagement of videos published in each 30-day window.",
         )
     else:
@@ -487,7 +501,7 @@ def build_channel_analytics(
             note="No recent videos available for period comparison.",
         )
 
-    videos_list = [VideoItem(**row) for row in df.to_dict(orient="records")] if not df.empty else []
+    videos_list = [VideoItem(**row) for row in parsed_rows]
     insights = _build_insights(channel_info, kpis, mix, pub_freq, videos_list)
 
     limitations = [
